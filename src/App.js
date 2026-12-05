@@ -3,7 +3,7 @@
 import React, { useState, useEffect } from 'react';
 import { initializeApp } from 'firebase/app';
 import { getAuth, signInWithCustomToken, signInAnonymously, onAuthStateChanged } from 'firebase/auth';
-import { getFirestore, doc, setDoc, getDoc, collection, onSnapshot, updateDoc, increment, deleteDoc } from 'firebase/firestore';
+import { getFirestore, doc, setDoc, getDoc, collection, onSnapshot, updateDoc, increment, deleteDoc, writeBatch } from 'firebase/firestore';
 import { 
   Camera, Film, Clock, Award, CheckCircle, Calendar, 
   Zap, Plus, Trash2, Eye, Edit3, Save, 
@@ -28,7 +28,26 @@ const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const db = getFirestore(app);
 
-const finalAppId = typeof __app_id !== 'undefined' ? __app_id : 'the-spark-studios-quotes';
+// --- STAGING DETECTION ---
+// Preview deploys (any branch other than main) and localhost use a separate data space,
+// so testing (e.g. bulk delete) can never touch real client quotes.
+const HOSTNAME = typeof window !== 'undefined' ? window.location.hostname : '';
+const IS_STAGING =
+  process.env.REACT_APP_VERCEL_ENV === 'preview' ||
+  (HOSTNAME.includes('-git-') && !HOSTNAME.includes('-git-main-')) ||
+  HOSTNAME === 'localhost' ||
+  HOSTNAME === '127.0.0.1';
+const PROD_APP_ID = 'the-spark-studios-quotes';
+const STAGING_APP_ID = 'the-spark-studios-quotes-staging';
+const finalAppId = typeof __app_id !== 'undefined' ? __app_id : (IS_STAGING ? STAGING_APP_ID : PROD_APP_ID);
+
+const parsePrice = (value) => {
+  const n = Number(String(value ?? '').replace(/[^0-9.]/g, ''));
+  return Number.isFinite(n) ? n : 0;
+};
+
+const formatMoney = (value) =>
+  new Intl.NumberFormat('en-CA', { style: 'currency', currency: 'CAD', maximumFractionDigits: 0 }).format(value || 0);
 const WHATSAPP_NUMBER = "16478633135";
 const EXPIRY_DAYS = 30;
 const LOGO_URL = "https://thesparkstudios.ca/wp-content/uploads/2025/01/logo@2x.png";
@@ -146,6 +165,17 @@ const App = () => {
   const [deletingId, setDeletingId] = useState(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [videoStarted, setVideoStarted] = useState(false);
+
+  // Booking tracker
+  const [bookingId, setBookingId] = useState(null);
+  const [bookingAmount, setBookingAmount] = useState('');
+  const [quoteFilter, setQuoteFilter] = useState('all'); // 'all' | 'open' | 'booked'
+
+  // Bulk selection
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState([]);
+  const [confirmBulk, setConfirmBulk] = useState(false);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
 
   const initialProposalState = {
     isActive: true,
@@ -426,6 +456,10 @@ const App = () => {
   };
 
   const getQuoteStatus = (quote) => {
+    if (quote.booked) {
+      return { label: 'Booked', className: 'bg-[#C5A059] text-white border border-[#C5A059]' };
+    }
+
     if (quote.isActive === false) {
       return { label: 'Inactive', className: 'bg-slate-200 text-slate-500 border border-slate-300' };
     }
@@ -507,6 +541,89 @@ const App = () => {
     }
   };
 
+  // --- Booking tracker ---
+  const getSuggestedAmount = (quote) => {
+    const visible = (quote.packages || []).filter((p) => p.isVisible !== false);
+    const pick = visible.find((p) => p.isHighlighted) || visible[0];
+    const amount = pick ? parsePrice(pick.price) : 0;
+    return amount ? String(amount) : '';
+  };
+
+  const startBooking = (quote) => {
+    setBookingId(quote.id);
+    setBookingAmount(quote.booked && quote.bookedAmount ? String(quote.bookedAmount) : getSuggestedAmount(quote));
+  };
+
+  const cancelBooking = () => {
+    setBookingId(null);
+    setBookingAmount('');
+  };
+
+  const confirmBooking = async (quote) => {
+    try {
+      const docRef = doc(db, 'artifacts', finalAppId, 'public', 'data', 'quotes', quote.id);
+      await updateDoc(docRef, {
+        booked: true,
+        bookedAmount: parsePrice(bookingAmount),
+        bookedAt: quote.booked && quote.bookedAt ? quote.bookedAt : Date.now()
+      });
+      cancelBooking();
+      setFbError(null);
+    } catch (err) {
+      setFbError('Booking update failed.');
+    }
+  };
+
+  const unmarkBooked = async (quoteId) => {
+    try {
+      const docRef = doc(db, 'artifacts', finalAppId, 'public', 'data', 'quotes', quoteId);
+      await updateDoc(docRef, { booked: false, bookedAmount: null, bookedAt: null });
+      cancelBooking();
+      setFbError(null);
+    } catch (err) {
+      setFbError('Booking update failed.');
+    }
+  };
+
+  // --- Bulk selection ---
+  const toggleSelect = (id) => {
+    setConfirmBulk(false);
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const exitSelectMode = () => {
+    setSelectMode(false);
+    setSelectedIds([]);
+    setConfirmBulk(false);
+  };
+
+  const handleBulkDelete = async () => {
+    if (selectedIds.length === 0) return;
+    setBulkDeleting(true);
+    try {
+      // Firestore batches hold up to 500 writes; chunk to be safe.
+      for (let i = 0; i < selectedIds.length; i += 400) {
+        const batch = writeBatch(db);
+        selectedIds.slice(i, i + 400).forEach((id) => {
+          batch.delete(doc(db, 'artifacts', finalAppId, 'public', 'data', 'quotes', id));
+        });
+        await batch.commit();
+      }
+
+      if (selectedIds.includes(currentQuoteId)) {
+        setCurrentQuoteId(null);
+        setProposalData(buildFreshProposalState());
+      }
+
+      exitSelectMode();
+      setFbError(null);
+    } catch (err) {
+      setFbError('Bulk delete failed.');
+    } finally {
+      setBulkDeleting(false);
+    }
+  };
+
   const handleDuplicate = async (quote) => {
     if (!auth.currentUser) return;
 
@@ -520,7 +637,10 @@ const App = () => {
         createdAt: Date.now(),
         updatedAt: Date.now(),
         views: 0,
-        lastViewedAt: null
+        lastViewedAt: null,
+        booked: false,
+        bookedAmount: null,
+        bookedAt: null
       });
 
       await setDoc(doc(db, 'artifacts', finalAppId, 'public', 'data', 'quotes', duplicateId), duplicatedQuote);
@@ -555,7 +675,31 @@ const App = () => {
 
   const filteredQuotes = savedQuotes
     .filter((quote) => (quote.clientName || '').toLowerCase().includes(searchTerm.toLowerCase().trim()))
+    .filter((quote) => {
+      if (quoteFilter === 'booked') return !!quote.booked;
+      if (quoteFilter === 'open') return !quote.booked;
+      return true;
+    })
     .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+
+  // --- Dashboard stats ---
+  const bookedQuotes = savedQuotes.filter((q) => q.booked);
+  const bookedRevenue = bookedQuotes.reduce((sum, q) => sum + (Number(q.bookedAmount) || 0), 0);
+  // "Sent" = every quote that isn't still a fresh draft (booked ones always count).
+  const sentCount = savedQuotes.filter((q) => q.booked || getQuoteStatus(q).label !== 'Draft').length;
+  const closeRate = sentCount > 0 ? Math.round((bookedQuotes.length / sentCount) * 100) : null;
+  const averageBooking = bookedQuotes.length > 0 ? bookedRevenue / bookedQuotes.length : 0;
+
+  const allVisibleSelected = filteredQuotes.length > 0 && filteredQuotes.every((q) => selectedIds.includes(q.id));
+  const toggleSelectAll = () => {
+    setConfirmBulk(false);
+    if (allVisibleSelected) {
+      setSelectedIds((prev) => prev.filter((id) => !filteredQuotes.some((q) => q.id === id)));
+    } else {
+      setSelectedIds((prev) => Array.from(new Set([...prev, ...filteredQuotes.map((q) => q.id)])));
+    }
+  };
+  const selectedBookedCount = savedQuotes.filter((q) => q.booked && selectedIds.includes(q.id)).length;
 
   const updateField = (f, v) => setProposalData(prev => ({ ...prev, [f]: v }));
   const updateDay = (id, f, v) => setProposalData(prev => ({ ...prev, days: prev.days.map(d => d.id === id ? { ...d, [f]: v } : d) }));
@@ -630,6 +774,13 @@ const App = () => {
         }
       `}</style>
 
+      {/* ---- STAGING BANNER ---- */}
+      {IS_STAGING && (
+        <div className="no-print bg-amber-400 text-amber-950 text-center text-[10px] font-black uppercase tracking-[0.3em] py-2">
+          Staging — test data only ({finalAppId})
+        </div>
+      )}
+
       {/* ---- ADMIN TOOLBAR ---- */}
       {isAdmin && view !== 'dashboard' && (
         <div className="sticky top-0 z-50 bg-slate-950 text-white px-6 py-3 flex items-center gap-4 text-xs font-sans font-black">
@@ -659,12 +810,42 @@ const App = () => {
                 <h1 className="text-4xl font-serif italic text-slate-950 font-black">Spark Portal</h1>
                 <p className="text-[10px] font-black text-slate-400 tracking-[0.4em] uppercase mt-2">Quote Management</p>
               </div>
-              <button onClick={createNew} className="flex items-center gap-2 bg-slate-950 text-white px-6 py-3 rounded-2xl text-xs font-black uppercase tracking-widest hover:bg-[#C5A059] transition-all">
-                <Plus size={16}/> New Quote
-              </button>
+              <div className="flex items-center gap-3">
+                <button
+                  onClick={() => (selectMode ? exitSelectMode() : setSelectMode(true))}
+                  className={`flex items-center gap-2 px-5 py-3 rounded-2xl text-xs font-black uppercase tracking-widest border transition-all ${selectMode ? 'bg-slate-950 text-white border-slate-950' : 'bg-white text-slate-600 border-slate-200 hover:border-slate-400'}`}
+                >
+                  <CheckCircle size={16}/> {selectMode ? 'Done' : 'Select'}
+                </button>
+                <button onClick={createNew} className="flex items-center gap-2 bg-slate-950 text-white px-6 py-3 rounded-2xl text-xs font-black uppercase tracking-widest hover:bg-[#C5A059] transition-all">
+                  <Plus size={16}/> New Quote
+                </button>
+              </div>
             </div>
 
-            <div className="mb-6">
+            {/* ---- STATS BAR ---- */}
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-8">
+              <div className="bg-slate-950 rounded-[1.75rem] p-6 text-white">
+                <p className="text-[9px] font-black uppercase tracking-[0.3em] text-[#C5A059] mb-3">Booked Revenue</p>
+                <p className="text-3xl font-serif italic font-black leading-none">{formatMoney(bookedRevenue)}</p>
+              </div>
+              <div className="bg-white rounded-[1.75rem] border border-slate-100 p-6">
+                <p className="text-[9px] font-black uppercase tracking-[0.3em] text-slate-400 mb-3">Bookings</p>
+                <p className="text-3xl font-serif italic font-black text-slate-950 leading-none">{bookedQuotes.length}</p>
+              </div>
+              <div className="bg-white rounded-[1.75rem] border border-slate-100 p-6">
+                <p className="text-[9px] font-black uppercase tracking-[0.3em] text-slate-400 mb-3">Close Rate</p>
+                <p className="text-3xl font-serif italic font-black text-slate-950 leading-none">{closeRate === null ? '—' : `${closeRate}%`}</p>
+                <p className="text-[9px] font-black uppercase tracking-widest text-slate-300 mt-2">{bookedQuotes.length} of {sentCount} sent</p>
+              </div>
+              <div className="bg-white rounded-[1.75rem] border border-slate-100 p-6">
+                <p className="text-[9px] font-black uppercase tracking-[0.3em] text-slate-400 mb-3">Avg. Booking</p>
+                <p className="text-3xl font-serif italic font-black text-slate-950 leading-none">{bookedQuotes.length ? formatMoney(averageBooking) : '—'}</p>
+              </div>
+            </div>
+
+            {/* ---- SEARCH + FILTER ---- */}
+            <div className="flex flex-col md:flex-row md:items-center gap-4 mb-6">
               <input
                 type="text"
                 placeholder="Search by client name..."
@@ -672,34 +853,134 @@ const App = () => {
                 onChange={(e) => setSearchTerm(e.target.value)}
                 className="w-full max-w-sm px-5 py-3 border border-slate-200 bg-white rounded-2xl text-sm outline-none focus:ring-1 focus:ring-slate-300 font-sans"
               />
+              <div className="flex items-center gap-1 bg-white border border-slate-200 rounded-2xl p-1 w-fit">
+                {[
+                  { key: 'all', label: `All (${savedQuotes.length})` },
+                  { key: 'open', label: `Open (${savedQuotes.length - bookedQuotes.length})` },
+                  { key: 'booked', label: `Booked (${bookedQuotes.length})` }
+                ].map((tab) => (
+                  <button
+                    key={tab.key}
+                    onClick={() => setQuoteFilter(tab.key)}
+                    className={`px-4 py-2 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all ${quoteFilter === tab.key ? 'bg-slate-950 text-white' : 'text-slate-400 hover:text-slate-700'}`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
             </div>
+
+            {/* ---- BULK ACTION BAR ---- */}
+            {selectMode && (
+              <div className="sticky top-4 z-40 mb-6 bg-slate-950 text-white rounded-2xl px-5 py-4 flex flex-wrap items-center gap-4 shadow-xl">
+                <button onClick={toggleSelectAll} className="flex items-center gap-2 text-[10px] font-black uppercase tracking-widest text-slate-300 hover:text-white transition-colors">
+                  <span className={`w-5 h-5 rounded-md border flex items-center justify-center ${allVisibleSelected ? 'bg-[#C5A059] border-[#C5A059]' : 'border-slate-500'}`}>
+                    {allVisibleSelected && <Check size={12}/>}
+                  </span>
+                  {allVisibleSelected ? 'Clear all' : 'Select all'}
+                </button>
+                <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">{selectedIds.length} selected</span>
+                <div className="flex-1"/>
+                {confirmBulk ? (
+                  <div className="flex flex-wrap items-center gap-3">
+                    <span className="text-[11px] font-black text-rose-300">
+                      Delete {selectedIds.length} quote{selectedIds.length === 1 ? '' : 's'} permanently?
+                      {selectedBookedCount > 0 && ` ${selectedBookedCount} booked — they'll drop out of your totals.`}
+                    </span>
+                    <button onClick={handleBulkDelete} disabled={bulkDeleting} className="px-4 py-2 rounded-xl bg-rose-500 hover:bg-rose-600 text-white text-[10px] font-black uppercase tracking-widest disabled:opacity-50">
+                      {bulkDeleting ? 'Deleting...' : 'Yes, delete'}
+                    </button>
+                    <button onClick={() => setConfirmBulk(false)} className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-[10px] font-black uppercase tracking-widest">Cancel</button>
+                  </div>
+                ) : (
+                  <button
+                    onClick={() => setConfirmBulk(true)}
+                    disabled={selectedIds.length === 0}
+                    className="flex items-center gap-2 px-4 py-2 rounded-xl bg-rose-500 hover:bg-rose-600 text-white text-[10px] font-black uppercase tracking-widest disabled:opacity-30 disabled:cursor-not-allowed"
+                  >
+                    <Trash2 size={13}/> Delete selected
+                  </button>
+                )}
+              </div>
+            )}
 
             {fbError && <div className="mb-6 p-4 bg-rose-50 border border-rose-100 rounded-2xl text-rose-700 text-xs font-black flex items-center gap-2"><AlertCircle size={14}/>{fbError}</div>}
 
             {filteredQuotes.length === 0 ? (
               <div className="text-center py-24 text-slate-400">
                 <List size={40} className="mx-auto mb-4 opacity-30"/>
-                <p className="text-sm font-black uppercase tracking-widest">{searchTerm ? 'No quotes match your search' : 'No quotes yet'}</p>
+                <p className="text-sm font-black uppercase tracking-widest">
+                  {searchTerm ? 'No quotes match your search' : quoteFilter === 'booked' ? 'No bookings yet' : 'No quotes yet'}
+                </p>
               </div>
             ) : (
               <div className="space-y-4">
                 {filteredQuotes.map(quote => {
                   const status = getQuoteStatus(quote);
                   const isDeleting = deletingId === quote.id;
+                  const isSelected = selectedIds.includes(quote.id);
+                  const isBookingThis = bookingId === quote.id;
                   return (
-                    <div key={quote.id} className="bg-white rounded-[2rem] border border-slate-100 p-6 flex items-center gap-6 group hover:shadow-md transition-all">
+                    <div
+                      key={quote.id}
+                      className={`bg-white rounded-[2rem] border p-6 flex flex-wrap md:flex-nowrap items-center gap-6 group hover:shadow-md transition-all ${isSelected ? 'border-[#C5A059] ring-1 ring-[#C5A059]/40' : quote.booked ? 'border-[#C5A059]/30' : 'border-slate-100'}`}
+                    >
+                      {selectMode && (
+                        <button
+                          onClick={() => toggleSelect(quote.id)}
+                          aria-label={isSelected ? 'Deselect quote' : 'Select quote'}
+                          className={`w-6 h-6 rounded-lg border-2 flex items-center justify-center shrink-0 transition-all ${isSelected ? 'bg-[#C5A059] border-[#C5A059] text-white' : 'border-slate-300 hover:border-[#C5A059]'}`}
+                        >
+                          {isSelected && <Check size={14}/>}
+                        </button>
+                      )}
                       <div className="flex-1 min-w-0">
                         <div className="flex items-center gap-3 mb-2">
                           <h3 className="font-black text-slate-950 truncate">{quote.clientName || 'Untitled'}</h3>
                           <span className={`text-[9px] font-black px-2 py-1 rounded-lg uppercase tracking-widest ${status.className}`}>{status.label}</span>
                         </div>
-                        <div className="flex items-center gap-4 text-[10px] text-slate-400 font-black uppercase tracking-wider">
+                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[10px] text-slate-400 font-black uppercase tracking-wider">
+                          {quote.booked && (
+                            <span className="text-[#C5A059]">Booked {formatMoney(quote.bookedAmount)}{quote.bookedAt ? ` · ${new Date(quote.bookedAt).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })}` : ''}</span>
+                          )}
                           <span><Eye size={10} className="inline mr-1"/>{quote.views || 0} views</span>
                           <span>Updated {getTimeAgo(quote.updatedAt)}</span>
                           {quote.lastViewedAt && <span>Last viewed {getTimeAgo(quote.lastViewedAt)}</span>}
                         </div>
+
+                        {isBookingThis && (
+                          <div className="mt-4 flex flex-wrap items-center gap-3 bg-[#fdfcf9] border border-[#C5A059]/20 rounded-2xl p-3">
+                            <span className="text-[10px] font-black uppercase tracking-widest text-[#C5A059]">Booked for</span>
+                            <div className="flex items-center bg-white border border-slate-200 rounded-xl px-3 py-2">
+                              <span className="text-sm font-black text-slate-400 mr-1">$</span>
+                              <input
+                                autoFocus
+                                inputMode="decimal"
+                                value={bookingAmount}
+                                onChange={(e) => setBookingAmount(e.target.value)}
+                                onKeyDown={(e) => { if (e.key === 'Enter') confirmBooking(quote); if (e.key === 'Escape') cancelBooking(); }}
+                                placeholder="Final amount"
+                                className="w-32 text-sm font-black text-slate-950 outline-none"
+                              />
+                            </div>
+                            <button onClick={() => confirmBooking(quote)} className="px-4 py-2 rounded-xl bg-[#C5A059] hover:bg-[#b8934d] text-white text-[10px] font-black uppercase tracking-widest">
+                              {quote.booked ? 'Update' : 'Mark booked'}
+                            </button>
+                            {quote.booked && (
+                              <button onClick={() => unmarkBooked(quote.id)} className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-rose-50 hover:text-rose-500 text-slate-500 text-[10px] font-black uppercase tracking-widest">Unbook</button>
+                            )}
+                            <button onClick={cancelBooking} className="px-3 py-2 text-slate-400 hover:text-slate-700 text-[10px] font-black uppercase tracking-widest">Cancel</button>
+                          </div>
+                        )}
                       </div>
                       <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          onClick={() => (isBookingThis ? cancelBooking() : startBooking(quote))}
+                          title={quote.booked ? 'Edit booking' : 'Mark as booked'}
+                          className={`p-2 rounded-xl transition-all ${quote.booked ? 'bg-[#C5A059] text-white hover:bg-[#b8934d]' : 'bg-slate-50 text-slate-400 hover:bg-[#C5A059]/10 hover:text-[#C5A059]'}`}
+                        >
+                          <CheckCircle size={14}/>
+                        </button>
                         <button
                           onClick={() => toggleQuoteActive(quote.id, quote.isActive !== false)}
                           title={quote.isActive === false ? 'Activate' : 'Deactivate'}
@@ -714,9 +995,9 @@ const App = () => {
                         >
                           <RefreshCw size={14}/>
                         </button>
-                        <button onClick={() => handleDuplicate(quote)} className="p-2 rounded-xl bg-slate-50 text-slate-400 hover:bg-slate-100 transition-all"><Copy size={14}/></button>
-                        <button onClick={() => { setProposalData(quote); setCurrentQuoteId(quote.id); setView('editor'); window.location.hash = `#/quote/${quote.id}`; }} className="p-2 rounded-xl bg-slate-50 text-slate-400 hover:bg-slate-100 transition-all"><Edit3 size={14}/></button>
-                        <button onClick={() => { window.open(`${window.location.origin}${window.location.pathname}#/quote/${quote.id}`, '_blank'); }} className="p-2 rounded-xl bg-slate-50 text-slate-400 hover:bg-slate-100 transition-all"><Eye size={14}/></button>
+                        <button onClick={() => handleDuplicate(quote)} title="Duplicate" className="p-2 rounded-xl bg-slate-50 text-slate-400 hover:bg-slate-100 transition-all"><Copy size={14}/></button>
+                        <button onClick={() => { setProposalData(quote); setCurrentQuoteId(quote.id); setView('editor'); window.location.hash = `#/quote/${quote.id}`; }} title="Edit" className="p-2 rounded-xl bg-slate-50 text-slate-400 hover:bg-slate-100 transition-all"><Edit3 size={14}/></button>
+                        <button onClick={() => { window.open(`${window.location.origin}${window.location.pathname}#/quote/${quote.id}`, '_blank'); }} title="Preview" className="p-2 rounded-xl bg-slate-50 text-slate-400 hover:bg-slate-100 transition-all"><Eye size={14}/></button>
                         <button
                           onClick={() => {
                             const url = `${window.location.origin}${window.location.pathname}#/quote/${quote.id}`;
@@ -724,6 +1005,7 @@ const App = () => {
                             setCopyFeedback(true);
                             setTimeout(() => setCopyFeedback(false), 2000);
                           }}
+                          title="Copy link"
                           className="p-2 rounded-xl bg-slate-50 text-slate-400 hover:bg-blue-50 hover:text-blue-500 transition-all"
                         >
                           <Share2 size={14}/>
@@ -734,7 +1016,7 @@ const App = () => {
                             <button onClick={() => setDeletingId(null)} className="px-3 py-2 rounded-xl bg-slate-100 text-slate-500 text-[10px] font-black uppercase">Cancel</button>
                           </div>
                         ) : (
-                          <button onClick={() => setDeletingId(quote.id)} className="p-2 rounded-xl bg-slate-50 text-slate-300 hover:bg-rose-50 hover:text-rose-400 transition-all"><Trash2 size={14}/></button>
+                          <button onClick={() => setDeletingId(quote.id)} title="Delete" className="p-2 rounded-xl bg-slate-50 text-slate-300 hover:bg-rose-50 hover:text-rose-400 transition-all"><Trash2 size={14}/></button>
                         )}
                       </div>
                     </div>
