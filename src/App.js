@@ -50,6 +50,35 @@ const parsePrice = (value) => {
   return Number.isFinite(n) ? n : 0;
 };
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+// Expiry counts from the last "reset expiry", falling back to the created date.
+// (Resetting no longer overwrites createdAt, so the created date stays true.)
+const getExpiryBase = (quote) => quote?.expiresFrom || quote?.createdAt || Date.now();
+
+// <input type="date"> helpers. Timestamps are stored as ms; wedding dates as "YYYY-MM-DD".
+const toInputDate = (ts) => {
+  if (!ts) return '';
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+};
+
+const fromInputDate = (value) => {
+  if (!value) return null;
+  const [y, m, d] = value.split('-').map(Number);
+  if (!y || !m || !d) return null;
+  return new Date(y, m - 1, d, 12).getTime(); // noon, so time zones never shift the day
+};
+
+const formatShortDate = (value) => {
+  if (!value) return '—';
+  const ts = typeof value === 'string' ? fromInputDate(value) : value;
+  if (!ts) return '—';
+  return new Date(ts).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
+};
+
 const formatMoney = (value) =>
   new Intl.NumberFormat('en-CA', { style: 'currency', currency: 'CAD', maximumFractionDigits: 0 }).format(value || 0);
 const WHATSAPP_NUMBER = "16478633135";
@@ -174,7 +203,14 @@ const App = () => {
   // Booking tracker
   const [bookingId, setBookingId] = useState(null);
   const [bookingAmount, setBookingAmount] = useState('');
+  const [bookingWeddingDate, setBookingWeddingDate] = useState('');
   const [quoteFilter, setQuoteFilter] = useState('all'); // 'all' | 'open' | 'booked'
+  const [sortBy, setSortBy] = useState('updated'); // 'updated' | 'created-desc' | 'created-asc' | 'amount-desc' | 'name'
+
+  // Bookings report
+  const [reportYear, setReportYear] = useState('all');
+  const [reportGroupBy, setReportGroupBy] = useState('wedding'); // 'wedding' | 'booked'
+  const [reportSaving, setReportSaving] = useState(null);
 
   // Bulk selection
   const [selectMode, setSelectMode] = useState(false);
@@ -316,6 +352,8 @@ const App = () => {
       document.title = `The Spark Studios | Proposal for ${proposalData.clientName}`;
     } else if (view === 'editor') {
       document.title = `Editor | ${proposalData.clientName}`;
+    } else if (view === 'report') {
+      document.title = "Spark Portal | Bookings Report";
     } else {
       document.title = "Spark Portal | Dashboard";
     }
@@ -387,8 +425,7 @@ const App = () => {
 
             setProposalData(data);
             setNotFound(false); 
-            const created = data.createdAt || Date.now();
-            setIsExpired(Date.now() > created + (EXPIRY_DAYS * 24 * 60 * 60 * 1000));
+            setIsExpired(Date.now() > getExpiryBase(data) + (EXPIRY_DAYS * DAY_MS));
             if (!isAdmin) {
               await updateDoc(docRef, { views: increment(1), lastViewedAt: Date.now() });
             }
@@ -430,9 +467,9 @@ const App = () => {
     try {
       const docRef = doc(db, 'artifacts', finalAppId, 'public', 'data', 'quotes', quoteId);
       const newCreatedAt = Date.now();
-      await updateDoc(docRef, { createdAt: newCreatedAt, isActive: true });
+      await updateDoc(docRef, { expiresFrom: newCreatedAt, isActive: true });
       if (currentQuoteId === quoteId) {
-        setProposalData(prev => ({ ...prev, createdAt: newCreatedAt, isActive: true }));
+        setProposalData(prev => ({ ...prev, expiresFrom: newCreatedAt, isActive: true }));
         setIsExpired(false);
       }
     } catch (err) {
@@ -488,7 +525,7 @@ const App = () => {
     
     const created = quote.createdAt || 0;
     const updated = quote.updatedAt || created;
-    const expiryTime = created + (EXPIRY_DAYS * 24 * 60 * 60 * 1000);
+    const expiryTime = (quote.expiresFrom || created) + (EXPIRY_DAYS * DAY_MS);
 
     if (created && Date.now() > expiryTime) {
       return { label: 'Expired', className: 'bg-rose-50 text-rose-700 border border-rose-100' };
@@ -574,11 +611,13 @@ const App = () => {
   const startBooking = (quote) => {
     setBookingId(quote.id);
     setBookingAmount(quote.booked && quote.bookedAmount ? String(quote.bookedAmount) : getSuggestedAmount(quote));
+    setBookingWeddingDate(quote.weddingDate || '');
   };
 
   const cancelBooking = () => {
     setBookingId(null);
     setBookingAmount('');
+    setBookingWeddingDate('');
   };
 
   const confirmBooking = async (quote) => {
@@ -587,12 +626,37 @@ const App = () => {
       await updateDoc(docRef, {
         booked: true,
         bookedAmount: parsePrice(bookingAmount),
-        bookedAt: quote.booked && quote.bookedAt ? quote.bookedAt : Date.now()
+        bookedAt: quote.booked && quote.bookedAt ? quote.bookedAt : Date.now(),
+        weddingDate: bookingWeddingDate || null
       });
       cancelBooking();
       setFbError(null);
     } catch (err) {
       setFbError('Booking update failed.');
+    }
+  };
+
+  // Saves one field from the bookings report (amount, wedding date or booked date).
+  const updateBookingField = async (quote, field, rawValue) => {
+    let value;
+    if (field === 'bookedAmount') value = parsePrice(rawValue);
+    else if (field === 'bookedAt') value = fromInputDate(rawValue);
+    else if (field === 'weddingDate') value = rawValue || null;
+    else return;
+
+    const current = field === 'bookedAmount' ? Number(quote.bookedAmount) || 0 : (quote[field] ?? null);
+    if (value === current) return;
+    if (field === 'bookedAt' && !value) return; // a booking always keeps a booked date
+
+    setReportSaving(`${quote.id}:${field}`);
+    try {
+      const docRef = doc(db, 'artifacts', finalAppId, 'public', 'data', 'quotes', quote.id);
+      await updateDoc(docRef, { [field]: value });
+      setFbError(null);
+    } catch (err) {
+      setFbError('Could not save that change.');
+    } finally {
+      setReportSaving(null);
     }
   };
 
@@ -662,7 +726,9 @@ const App = () => {
         lastViewedAt: null,
         booked: false,
         bookedAmount: null,
-        bookedAt: null
+        bookedAt: null,
+        weddingDate: null,
+        expiresFrom: null
       });
 
       await setDoc(doc(db, 'artifacts', finalAppId, 'public', 'data', 'quotes', duplicateId), duplicatedQuote);
@@ -726,7 +792,75 @@ const App = () => {
       if (quoteFilter === 'open') return !quote.booked;
       return true;
     })
-    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+    .sort((a, b) => {
+      switch (sortBy) {
+        case 'created-desc': return (b.createdAt || 0) - (a.createdAt || 0);
+        case 'created-asc': return (a.createdAt || 0) - (b.createdAt || 0);
+        case 'amount-desc': return (Number(b.bookedAmount) || 0) - (Number(a.bookedAmount) || 0) || (b.updatedAt || 0) - (a.updatedAt || 0);
+        case 'name': return (a.clientName || '').localeCompare(b.clientName || '');
+        default: return (b.updatedAt || 0) - (a.updatedAt || 0);
+      }
+    });
+
+  // --- Bookings report ---
+  const getReportYear = (quote) => {
+    if (reportGroupBy === 'wedding') return quote.weddingDate ? quote.weddingDate.slice(0, 4) : 'none';
+    return quote.bookedAt ? String(new Date(quote.bookedAt).getFullYear()) : 'none';
+  };
+  const reportYearSummary = (() => {
+    const map = {};
+    savedQuotes.filter((q) => q.booked).forEach((q) => {
+      const y = getReportYear(q);
+      if (!map[y]) map[y] = { year: y, count: 0, total: 0 };
+      map[y].count += 1;
+      map[y].total += Number(q.bookedAmount) || 0;
+    });
+    return Object.values(map).sort((a, b) => {
+      if (a.year === 'none') return 1;
+      if (b.year === 'none') return -1;
+      return Number(b.year) - Number(a.year);
+    });
+  })();
+  const reportRows = savedQuotes
+    .filter((q) => q.booked && (reportYear === 'all' || getReportYear(q) === reportYear))
+    .sort((a, b) => {
+      const key = (q) => (reportGroupBy === 'wedding' ? (q.weddingDate ? fromInputDate(q.weddingDate) : Infinity) : (q.bookedAt || Infinity));
+      return key(a) - key(b) || (a.clientName || '').localeCompare(b.clientName || '');
+    });
+  const reportTotal = reportRows.reduce((sum, q) => sum + (Number(q.bookedAmount) || 0), 0);
+  const reportMonths = (() => {
+    if (reportYear === 'all' || reportYear === 'none') return [];
+    const totals = Array.from({ length: 12 }, (_, i) => ({ month: i, count: 0, total: 0 }));
+    reportRows.forEach((q) => {
+      const ts = reportGroupBy === 'wedding' ? fromInputDate(q.weddingDate) : q.bookedAt;
+      if (!ts) return;
+      const m = new Date(ts).getMonth();
+      totals[m].count += 1;
+      totals[m].total += Number(q.bookedAmount) || 0;
+    });
+    return totals;
+  })();
+
+  const downloadReportCsv = () => {
+    const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const header = ['Client', 'Wedding date', 'Booked on', 'Amount (CAD)'];
+    const lines = reportRows.map((q) => [
+      esc(q.clientName || 'Untitled'),
+      esc(q.weddingDate || ''),
+      esc(toInputDate(q.bookedAt)),
+      Number(q.bookedAmount) || 0
+    ].join(','));
+    lines.push(['"Total"', '', '', reportTotal].join(','));
+    const blob = new Blob([[header.map(esc).join(','), ...lines].join('\n')], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `spark-bookings-${reportYear === 'all' ? 'all-years' : reportYear === 'none' ? 'no-date' : reportYear}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
 
   // --- Dashboard stats ---
   const bookedQuotes = savedQuotes.filter((q) => q.booked);
@@ -868,6 +1002,12 @@ const App = () => {
               </div>
               <div className="flex items-center gap-3">
                 <button
+                  onClick={() => { exitSelectMode(); cancelBooking(); setView('report'); }}
+                  className="flex items-center gap-2 px-5 py-3 rounded-2xl text-xs font-black uppercase tracking-widest border bg-white text-slate-600 border-slate-200 hover:border-[#C5A059] hover:text-[#C5A059] transition-all"
+                >
+                  <Calendar size={16}/> Report
+                </button>
+                <button
                   onClick={() => (selectMode ? exitSelectMode() : setSelectMode(true))}
                   className={`flex items-center gap-2 px-5 py-3 rounded-2xl text-xs font-black uppercase tracking-widest border transition-all ${selectMode ? 'bg-slate-950 text-white border-slate-950' : 'bg-white text-slate-600 border-slate-200 hover:border-slate-400'}`}
                 >
@@ -924,6 +1064,18 @@ const App = () => {
                   </button>
                 ))}
               </div>
+              <select
+                value={sortBy}
+                onChange={(e) => setSortBy(e.target.value)}
+                aria-label="Sort quotes"
+                className="md:ml-auto px-4 py-3 border border-slate-200 bg-white rounded-2xl text-[10px] font-black uppercase tracking-widest text-slate-600 outline-none focus:ring-1 focus:ring-slate-300 cursor-pointer w-fit"
+              >
+                <option value="updated">Sort: Recently updated</option>
+                <option value="created-desc">Sort: Newest created</option>
+                <option value="created-asc">Sort: Oldest created</option>
+                <option value="amount-desc">Sort: Highest booked amount</option>
+                <option value="name">Sort: Name A–Z</option>
+              </select>
             </div>
 
             {/* ---- BULK ACTION BAR ---- */}
@@ -997,8 +1149,9 @@ const App = () => {
                         </div>
                         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[10px] text-slate-400 font-black uppercase tracking-wider">
                           {quote.booked && (
-                            <span className="text-[#C5A059]">Booked {formatMoney(quote.bookedAmount)}{quote.bookedAt ? ` · ${new Date(quote.bookedAt).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })}` : ''}</span>
+                            <span className="text-[#C5A059]">Booked {formatMoney(quote.bookedAmount)}{quote.weddingDate ? ` · Wedding ${formatShortDate(quote.weddingDate)}` : ''}</span>
                           )}
+                          <span>Created {formatShortDate(quote.createdAt)}</span>
                           <span><Eye size={10} className="inline mr-1"/>{quote.views || 0} views</span>
                           <span>Updated {getTimeAgo(quote.updatedAt)}</span>
                           {quote.lastViewedAt && <span>Last viewed {getTimeAgo(quote.lastViewedAt)}</span>}
@@ -1019,6 +1172,15 @@ const App = () => {
                                 className="w-32 text-sm font-black text-slate-950 outline-none"
                               />
                             </div>
+                            <label className="flex items-center gap-2 bg-white border border-slate-200 rounded-xl px-3 py-2">
+                              <span className="text-[9px] font-black uppercase tracking-widest text-slate-400">Wedding</span>
+                              <input
+                                type="date"
+                                value={bookingWeddingDate}
+                                onChange={(e) => setBookingWeddingDate(e.target.value)}
+                                className="text-sm font-bold text-slate-950 outline-none"
+                              />
+                            </label>
                             <button onClick={() => confirmBooking(quote)} className="px-4 py-2 rounded-xl bg-[#C5A059] hover:bg-[#b8934d] text-white text-[10px] font-black uppercase tracking-widest">
                               {quote.booked ? 'Update' : 'Mark booked'}
                             </button>
@@ -1080,6 +1242,165 @@ const App = () => {
                 })}
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* ---- BOOKINGS REPORT ---- */}
+      {view === 'report' && isAdmin && (
+        <div className="min-h-screen bg-slate-50 p-8">
+          <div className="max-w-5xl mx-auto">
+            <div className="flex flex-wrap items-end justify-between gap-6 mb-10">
+              <div>
+                <h1 className="text-4xl font-serif italic text-slate-950 font-black">Bookings Report</h1>
+                <p className="text-[10px] font-black text-slate-400 tracking-[0.4em] uppercase mt-2">Revenue by year</p>
+              </div>
+              <div className="flex items-center gap-3">
+                <div className="flex items-center gap-1 bg-white border border-slate-200 rounded-2xl p-1">
+                  {[
+                    { key: 'wedding', label: 'By wedding date' },
+                    { key: 'booked', label: 'By booked date' }
+                  ].map((opt) => (
+                    <button
+                      key={opt.key}
+                      onClick={() => { setReportGroupBy(opt.key); setReportYear('all'); }}
+                      className={`px-4 py-2 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all ${reportGroupBy === opt.key ? 'bg-slate-950 text-white' : 'text-slate-400 hover:text-slate-700'}`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  onClick={downloadReportCsv}
+                  disabled={reportRows.length === 0}
+                  className="flex items-center gap-2 bg-slate-950 text-white px-5 py-3 rounded-2xl text-[10px] font-black uppercase tracking-widest hover:bg-[#C5A059] transition-all disabled:opacity-30"
+                >
+                  <ExternalLink size={14}/> CSV
+                </button>
+              </div>
+            </div>
+
+            {fbError && <div className="mb-6 p-4 bg-rose-50 border border-rose-100 rounded-2xl text-rose-700 text-xs font-black flex items-center gap-2"><AlertCircle size={14}/>{fbError}</div>}
+
+            {/* Year tiles */}
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-8">
+              <button
+                onClick={() => setReportYear('all')}
+                className={`text-left rounded-[1.75rem] p-6 border transition-all ${reportYear === 'all' ? 'bg-slate-950 border-slate-950 text-white' : 'bg-white border-slate-100 hover:border-slate-300'}`}
+              >
+                <p className={`text-[9px] font-black uppercase tracking-[0.3em] mb-3 ${reportYear === 'all' ? 'text-[#C5A059]' : 'text-slate-400'}`}>All years</p>
+                <p className={`text-3xl font-serif italic font-black leading-none ${reportYear === 'all' ? 'text-white' : 'text-slate-950'}`}>{formatMoney(bookedRevenue)}</p>
+                <p className={`text-[9px] font-black uppercase tracking-widest mt-2 ${reportYear === 'all' ? 'text-slate-400' : 'text-slate-300'}`}>{bookedQuotes.length} booking{bookedQuotes.length === 1 ? '' : 's'}</p>
+              </button>
+              {reportYearSummary.map((y) => {
+                const active = reportYear === y.year;
+                return (
+                  <button
+                    key={y.year}
+                    onClick={() => setReportYear(y.year)}
+                    className={`text-left rounded-[1.75rem] p-6 border transition-all ${active ? 'bg-slate-950 border-slate-950 text-white' : y.year === 'none' ? 'bg-amber-50 border-amber-100 hover:border-amber-300' : 'bg-white border-slate-100 hover:border-slate-300'}`}
+                  >
+                    <p className={`text-[9px] font-black uppercase tracking-[0.3em] mb-3 ${active ? 'text-[#C5A059]' : y.year === 'none' ? 'text-amber-700' : 'text-slate-400'}`}>
+                      {y.year === 'none' ? (reportGroupBy === 'wedding' ? 'No wedding date' : 'No booked date') : y.year}
+                    </p>
+                    <p className={`text-3xl font-serif italic font-black leading-none ${active ? 'text-white' : 'text-slate-950'}`}>{formatMoney(y.total)}</p>
+                    <p className={`text-[9px] font-black uppercase tracking-widest mt-2 ${active ? 'text-slate-400' : 'text-slate-300'}`}>{y.count} booking{y.count === 1 ? '' : 's'}</p>
+                  </button>
+                );
+              })}
+            </div>
+
+            {reportGroupBy === 'wedding' && reportYearSummary.some((y) => y.year === 'none') && reportYear !== 'none' && (
+              <div className="mb-8 p-4 bg-amber-50 border border-amber-100 rounded-2xl text-amber-800 text-xs font-bold flex items-start gap-2">
+                <AlertCircle size={14} className="shrink-0 mt-0.5"/>
+                {reportYearSummary.find((y) => y.year === 'none').count} booking(s) have no wedding date yet, so they can't go under a year. Open "No wedding date" and fill them in.
+              </div>
+            )}
+
+            {/* Month breakdown for a single year */}
+            {reportMonths.length > 0 && (
+              <div className="bg-white rounded-[2rem] border border-slate-100 p-6 mb-8">
+                <p className="text-[9px] font-black uppercase tracking-[0.3em] text-slate-400 mb-4">{reportYear} by month · {reportGroupBy === 'wedding' ? 'wedding date' : 'booked date'}</p>
+                <div className="grid grid-cols-3 md:grid-cols-6 gap-3">
+                  {reportMonths.map((m) => (
+                    <div key={m.month} className={`rounded-2xl p-3 ${m.count ? 'bg-[#fdfcf9] border border-[#C5A059]/20' : 'bg-slate-50'}`}>
+                      <p className="text-[9px] font-black uppercase tracking-widest text-slate-400">{new Date(2000, m.month, 1).toLocaleString([], { month: 'short' })}</p>
+                      <p className={`text-sm font-black mt-1 ${m.count ? 'text-slate-950' : 'text-slate-300'}`}>{m.count ? formatMoney(m.total) : '—'}</p>
+                      {m.count > 0 && <p className="text-[9px] font-black text-[#C5A059] mt-0.5">{m.count} booking{m.count === 1 ? '' : 's'}</p>}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Editable table */}
+            {reportRows.length === 0 ? (
+              <div className="text-center py-24 text-slate-400">
+                <List size={40} className="mx-auto mb-4 opacity-30"/>
+                <p className="text-sm font-black uppercase tracking-widest">No bookings here yet</p>
+              </div>
+            ) : (
+              <div className="bg-white rounded-[2rem] border border-slate-100 overflow-hidden">
+                <div className="hidden md:grid grid-cols-[1fr_160px_160px_150px] gap-4 px-6 py-4 border-b border-slate-100 text-[9px] font-black uppercase tracking-[0.3em] text-slate-400">
+                  <span>Client</span><span>Wedding date</span><span>Booked on</span><span className="text-right">Amount</span>
+                </div>
+                {reportRows.map((q) => {
+                  const saving = (field) => reportSaving === `${q.id}:${field}`;
+                  const blurOnEnter = (e) => { if (e.key === 'Enter') e.currentTarget.blur(); };
+                  return (
+                    <div key={q.id} className="grid grid-cols-1 md:grid-cols-[1fr_160px_160px_150px] gap-3 md:gap-4 px-6 py-4 border-b border-slate-50 last:border-b-0 items-center">
+                      <div className="min-w-0">
+                        <p className="font-black text-slate-950 truncate">{q.clientName || 'Untitled'}</p>
+                        <p className="text-[9px] font-black uppercase tracking-widest text-slate-300 mt-1">Created {formatShortDate(q.createdAt)}</p>
+                      </div>
+                      <label className="flex md:block items-center gap-3">
+                        <span className="md:hidden text-[9px] font-black uppercase tracking-widest text-slate-400 w-24">Wedding</span>
+                        <input
+                          key={`${q.id}-w-${q.weddingDate || ''}`}
+                          type="date"
+                          defaultValue={q.weddingDate || ''}
+                          onBlur={(e) => updateBookingField(q, 'weddingDate', e.target.value)}
+                          onKeyDown={blurOnEnter}
+                          className={`w-full border rounded-xl px-3 py-2 text-sm font-bold outline-none focus:ring-1 focus:ring-[#C5A059] ${q.weddingDate ? 'border-slate-200 text-slate-950' : 'border-amber-200 bg-amber-50/50 text-slate-500'} ${saving('weddingDate') ? 'opacity-50' : ''}`}
+                        />
+                      </label>
+                      <label className="flex md:block items-center gap-3">
+                        <span className="md:hidden text-[9px] font-black uppercase tracking-widest text-slate-400 w-24">Booked on</span>
+                        <input
+                          key={`${q.id}-b-${q.bookedAt || ''}`}
+                          type="date"
+                          defaultValue={toInputDate(q.bookedAt)}
+                          onBlur={(e) => updateBookingField(q, 'bookedAt', e.target.value)}
+                          onKeyDown={blurOnEnter}
+                          className={`w-full border border-slate-200 rounded-xl px-3 py-2 text-sm font-bold text-slate-950 outline-none focus:ring-1 focus:ring-[#C5A059] ${saving('bookedAt') ? 'opacity-50' : ''}`}
+                        />
+                      </label>
+                      <label className="flex md:block items-center gap-3">
+                        <span className="md:hidden text-[9px] font-black uppercase tracking-widest text-slate-400 w-24">Amount</span>
+                        <div className={`flex items-center border border-slate-200 rounded-xl px-3 py-2 focus-within:ring-1 focus-within:ring-[#C5A059] w-full ${saving('bookedAmount') ? 'opacity-50' : ''}`}>
+                          <span className="text-sm font-black text-slate-400 mr-1">$</span>
+                          <input
+                            key={`${q.id}-a-${q.bookedAmount ?? ''}`}
+                            inputMode="decimal"
+                            defaultValue={q.bookedAmount ?? ''}
+                            onBlur={(e) => updateBookingField(q, 'bookedAmount', e.target.value)}
+                            onKeyDown={blurOnEnter}
+                            className="w-full text-right text-sm font-black text-slate-950 outline-none"
+                          />
+                        </div>
+                      </label>
+                    </div>
+                  );
+                })}
+                <div className="grid grid-cols-[1fr_auto] gap-4 px-6 py-5 bg-slate-950 text-white items-center">
+                  <span className="text-[10px] font-black uppercase tracking-[0.3em] text-[#C5A059]">
+                    Total · {reportYear === 'all' ? 'All years' : reportYear === 'none' ? 'No date' : reportYear} · {reportRows.length} booking{reportRows.length === 1 ? '' : 's'}
+                  </span>
+                  <span className="text-2xl font-serif italic font-black">{formatMoney(reportTotal)}</span>
+                </div>
+              </div>
+            )}
+            <p className="text-[10px] font-bold text-slate-400 mt-4">Changes save automatically when you click out of a field (or press Enter).</p>
           </div>
         </div>
       )}
@@ -1569,7 +1890,7 @@ const App = () => {
                       <div className="space-y-12">
                         <div className="flex gap-8">
                           <div className="w-16 h-16 rounded-[1.5rem] border border-white/20 flex items-center justify-center shrink-0 shadow-lg shadow-black/50 font-black"><Clock size={28} className="text-[#C5A059]" strokeWidth={1} /></div>
-                          <div className="font-black"><h4 className="font-black text-[11px] tracking-[0.4em] uppercase mb-4 text-[#C5A059]">Duration</h4><p className="text-xl font-bold text-white tracking-tight font-black leading-tight">Active for 30 days — Valid until {new Date((proposalData.createdAt || Date.now()) + (EXPIRY_DAYS * 24 * 60 * 60 * 1000)).toLocaleDateString()}</p></div>
+                          <div className="font-black"><h4 className="font-black text-[11px] tracking-[0.4em] uppercase mb-4 text-[#C5A059]">Duration</h4><p className="text-xl font-bold text-white tracking-tight font-black leading-tight">Active for 30 days — Valid until {new Date(getExpiryBase(proposalData) + (EXPIRY_DAYS * DAY_MS)).toLocaleDateString()}</p></div>
                         </div>
                         <div className="flex gap-8">
                           <div className="w-16 h-16 rounded-[1.5rem] border border-white/20 flex items-center justify-center shrink-0 shadow-lg shadow-black/50 font-black"><Award size={28} className="text-[#C5A059]" strokeWidth={1} /></div>
