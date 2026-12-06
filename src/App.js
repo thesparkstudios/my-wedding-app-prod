@@ -189,8 +189,18 @@ const HERO_VIDEO = {
   desktop: 'https://embed-ssl.wistia.com/deliveries/5f0016d726710637149482d19f02314317df64b9/file.mp4'  // 720p · ~17.4 MB
 };
 
+// Default personal note shown under "A Note From Waqar" on new quotes.
+const DEFAULT_PERSONAL_NOTE = "Congratulations on your wedding. I'd love to jump on a quick 15-minute call so I can make sure the quote actually fits what you're envisioning — there's a big difference between coverage and a cinematic story, and I want to make sure what I have quoted is the right fit for you.\n\nLooking forward!";
+
+// "Katrina's Mehndi" -> "Katrina"; "Ayesha & Imran" stays as is.
+const deriveGreetingName = (clientName = '') => {
+  const name = String(clientName).trim();
+  const m = name.match(/^(.+?)['\u2019]s\b/);
+  return (m ? m[1] : name).trim();
+};
+
 // Intro style used on the live site. On staging a switcher lets you compare.
-const DEFAULT_INTRO_STYLE = 'letterbox'; // 'letterbox' | 'fade' | 'off'
+const DEFAULT_INTRO_STYLE = 'fade'; // 'letterbox' | 'fade' | 'off'
 
 const prefersReducedMotion = () => {
   try { return window.matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (e) { return false; }
@@ -418,7 +428,8 @@ const App = () => {
   const initialProposalState = {
     isActive: true,
     clientName: "Ayushi & Family",
-    visionStatement: "To craft a cinematic narrative that encapsulates the vibrant tapestry of your wedding celebrations, weaving together the intimate moments, cultural richness, and joyous festivities into a timeless visual heirloom that resonates with love, tradition, and the unique spirit of her family.",
+    visionStatement: DEFAULT_PERSONAL_NOTE,
+    greetingName: "",
     heroImage: "https://images.unsplash.com/photo-1519741497674-611481863552?auto=format&fit=crop&q=80&w=2000",
     loomUrl: "", 
     showVideoInvite: true,
@@ -1726,8 +1737,23 @@ const App = () => {
               <input value={proposalData.clientName} onChange={e => updateField('clientName', e.target.value)} className="w-full border border-slate-200 rounded-2xl px-5 py-3 text-sm outline-none focus:ring-1 focus:ring-slate-300"/>
             </div>
             <div>
-              <label className="text-[10px] font-black uppercase tracking-widest text-slate-400 block mb-2">Vision Statement</label>
-              <textarea rows={4} value={proposalData.visionStatement} onChange={e => updateField('visionStatement', e.target.value)} className="w-full border border-slate-200 rounded-2xl px-5 py-3 text-sm outline-none focus:ring-1 focus:ring-slate-300 resize-none"/>
+              <label className="text-[10px] font-black uppercase tracking-widest text-slate-400 block mb-2">Greeting Name</label>
+              <input
+                value={proposalData.greetingName || ''}
+                onChange={e => updateField('greetingName', e.target.value)}
+                placeholder={deriveGreetingName(proposalData.clientName) || 'e.g. Ayesha & Imran'}
+                className="w-full border border-slate-200 rounded-2xl px-5 py-3 text-sm outline-none focus:ring-1 focus:ring-slate-300"
+              />
+              <p className="text-[10px] text-slate-400 mt-2">Shown as "Hi {(proposalData.greetingName || deriveGreetingName(proposalData.clientName)) || '…'}!" Leave empty to use the client name.</p>
+            </div>
+            <div>
+              <div className="flex items-center justify-between mb-2">
+                <label className="text-[10px] font-black uppercase tracking-widest text-slate-400">Personal Note <span className="normal-case tracking-normal font-bold">(A Note From Waqar)</span></label>
+                {proposalData.visionStatement !== DEFAULT_PERSONAL_NOTE && (
+                  <button onClick={() => updateField('visionStatement', DEFAULT_PERSONAL_NOTE)} className="text-[10px] font-black uppercase tracking-widest text-[#C5A059] hover:text-slate-950 transition-colors">Use default note</button>
+                )}
+              </div>
+              <textarea rows={6} value={proposalData.visionStatement} onChange={e => updateField('visionStatement', e.target.value)} className="w-full border border-slate-200 rounded-2xl px-5 py-3 text-sm outline-none focus:ring-1 focus:ring-slate-300 resize-none"/>
             </div>
             <div>
               <label className="text-[10px] font-black uppercase tracking-widest text-slate-400 block mb-2">Hero Image URL</label>
@@ -2007,10 +2033,35 @@ const App = () => {
                 </section>
               )}
 
-              {/* VISION */}
-              <section className="max-w-4xl mx-auto py-24 md:py-32 px-8 text-center">
-                <Reveal><p className="text-[10px] font-black text-slate-400 tracking-[0.5em] uppercase mb-8">The Vision</p></Reveal>
-                <Reveal delay={150}><p className="text-2xl md:text-3xl font-serif italic text-slate-800 leading-[1.7] font-medium">{proposalData.visionStatement}</p></Reveal>
+              {/* A NOTE FROM WAQAR */}
+              <section className="max-w-3xl mx-auto py-24 md:py-32 px-8 text-center">
+                <Reveal><p className="text-[10px] font-black text-[#C5A059] tracking-[0.5em] uppercase mb-10">A Note From Waqar</p></Reveal>
+                <Reveal delay={120}>
+                  <h2 className="text-4xl md:text-6xl font-serif italic text-slate-950 font-semibold leading-tight mb-10">
+                    Hi {(proposalData.greetingName || deriveGreetingName(proposalData.clientName)) || 'there'}!
+                  </h2>
+                </Reveal>
+                <Reveal delay={240}>
+                  <p className="text-xl md:text-2xl font-serif text-slate-700 leading-[1.75] font-medium whitespace-pre-line">{proposalData.visionStatement}</p>
+                </Reveal>
+                <Reveal delay={360}>
+                  <div className="mt-14 flex flex-col items-center">
+                    <img
+                      src={WAQAR_PHOTO}
+                      alt="Waqar"
+                      className="w-16 h-16 rounded-full object-cover object-top border-2 border-[#C5A059]/40 shadow-lg mb-4"
+                      onError={(e) => { e.target.style.display = 'none'; }}
+                    />
+                    <p className="text-4xl font-serif italic text-[#C5A059] font-semibold leading-none">Waqar</p>
+                    <p className="text-[9px] font-black uppercase tracking-[0.4em] text-slate-400 mt-3">Founder &amp; Cinematographer · The Spark Studios</p>
+                    <button
+                      onClick={() => openWhatsApp(`Hi Waqar! We'd love to book a quick 15-minute call about our quote (${proposalData.clientName}).`)}
+                      className="no-print mt-10 inline-flex items-center gap-3 px-8 py-4 rounded-full border border-[#C5A059] text-[#C5A059] hover:bg-[#C5A059] hover:text-white text-[10px] font-black uppercase tracking-[0.4em] transition-all"
+                    >
+                      Book a 15-min call <MessageCircle size={16}/>
+                    </button>
+                  </div>
+                </Reveal>
               </section>
 
               {/* COVERAGE DAYS */}
