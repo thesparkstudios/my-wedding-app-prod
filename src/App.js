@@ -1,6 +1,6 @@
 /* eslint-disable no-undef */
 /* eslint-disable no-unused-vars */
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { initializeApp } from 'firebase/app';
 import { getAuth, signInAnonymously, onAuthStateChanged, GoogleAuthProvider, signInWithPopup, signOut } from 'firebase/auth';
 import { getFirestore, doc, setDoc, getDoc, collection, onSnapshot, updateDoc, increment, deleteDoc, writeBatch } from 'firebase/firestore';
@@ -122,7 +122,7 @@ const ReviewCarousel = ({ reviews }) => {
 
         {/* Review text */}
         <div className="relative z-10 flex-1">
-          <p className="text-xl md:text-2xl text-[#333333] leading-[1.8] italic font-serif font-black">"{review.text}"</p>
+          <p className="text-xl md:text-2xl text-[#333333] leading-[1.8] italic font-serif font-medium">"{review.text}"</p>
         </div>
 
         {/* Author row */}
@@ -179,6 +179,196 @@ const ReviewCarousel = ({ reviews }) => {
   );
 };
 
+// =====================================================================
+// CINEMATIC LAYER — intro title sequence, video hero, scroll reveals
+// =====================================================================
+
+// Studio reel ("reel2024") hosted on Wistia — same clip as the website background.
+const HERO_VIDEO = {
+  mobile: 'https://embed-ssl.wistia.com/deliveries/bc71f35034cb592dc44ccbd6bba8beadf4e1d072/file.mp4',  // 540p · ~10.6 MB
+  desktop: 'https://embed-ssl.wistia.com/deliveries/5f0016d726710637149482d19f02314317df64b9/file.mp4'  // 720p · ~17.4 MB
+};
+
+// Intro style used on the live site. On staging a switcher lets you compare.
+const DEFAULT_INTRO_STYLE = 'letterbox'; // 'letterbox' | 'fade' | 'off'
+
+const prefersReducedMotion = () => {
+  try { return window.matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (e) { return false; }
+};
+
+const prefersSaveData = () => {
+  try { return !!(navigator.connection && navigator.connection.saveData); } catch (e) { return false; }
+};
+
+const safeSession = {
+  get: (k) => { try { return window.sessionStorage.getItem(k); } catch (e) { return null; } },
+  set: (k, v) => { try { window.sessionStorage.setItem(k, v); } catch (e) { /* storage unavailable */ } }
+};
+
+// Fades + lifts its content in the first time it scrolls into view.
+const Reveal = ({ children, delay = 0, className = '', style = {} }) => {
+  const ref = useRef(null);
+  const [shown, setShown] = useState(false);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return undefined;
+    if (prefersReducedMotion() || typeof IntersectionObserver === 'undefined') {
+      setShown(true);
+      return undefined;
+    }
+    const io = new IntersectionObserver(([entry]) => {
+      if (entry.isIntersecting) {
+        setShown(true);
+        io.disconnect();
+      }
+    }, { threshold: 0.12, rootMargin: '0px 0px -40px 0px' });
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
+
+  return (
+    <div ref={ref} className={`reveal ${shown ? 'reveal-in' : ''} ${className}`} style={{ ...style, transitionDelay: shown ? `${delay}ms` : '0ms' }}>
+      {children}
+    </div>
+  );
+};
+
+// Counts "150+" up from 0 when it scrolls into view. Non-numeric values render as-is.
+const CountUp = ({ value, duration = 1600 }) => {
+  const match = String(value).match(/^(\d+)(.*)$/);
+  const target = match ? Number(match[1]) : null;
+  const suffix = match ? match[2] : '';
+  const ref = useRef(null);
+  const [n, setN] = useState(() => (target === null || prefersReducedMotion() ? target : 0));
+
+  useEffect(() => {
+    if (target === null || prefersReducedMotion()) return undefined;
+    const el = ref.current;
+    if (!el || typeof IntersectionObserver === 'undefined') { setN(target); return undefined; }
+    let raf;
+    const finish = () => setN(target);
+    const io = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting) return;
+      io.disconnect();
+      const start = performance.now();
+      const tick = (now) => {
+        const p = Math.min(1, (now - start) / duration);
+        setN(Math.round(target * (1 - Math.pow(1 - p, 3))));
+        if (p < 1) raf = requestAnimationFrame(tick);
+      };
+      raf = requestAnimationFrame(tick);
+    }, { threshold: 0.4 });
+    io.observe(el);
+    window.addEventListener('beforeprint', finish);
+    return () => {
+      io.disconnect();
+      cancelAnimationFrame(raf);
+      window.removeEventListener('beforeprint', finish);
+    };
+  }, [target, duration]);
+
+  if (target === null) return <span>{value}</span>;
+  return <span ref={ref}>{n}{suffix}</span>;
+};
+
+// Opening title sequence. Tap / click / any key skips it.
+const CinematicIntro = ({ variant, clientName, onReveal, onDone }) => {
+  const doneRef = useRef(onDone);
+  const revealRef = useRef(onReveal);
+  doneRef.current = onDone;
+  revealRef.current = onReveal;
+
+  useEffect(() => {
+    const finish = () => { revealRef.current(); doneRef.current(); };
+    // The hero's own title starts fading in while the intro is still leaving, so there's no empty beat.
+    const revealTimer = setTimeout(() => revealRef.current(), variant === 'fade' ? 2500 : 3100);
+    const doneTimer = setTimeout(finish, variant === 'fade' ? 3600 : 4000);
+    window.addEventListener('keydown', finish);
+    return () => {
+      clearTimeout(revealTimer);
+      clearTimeout(doneTimer);
+      window.removeEventListener('keydown', finish);
+    };
+  }, [variant]);
+
+  const name = clientName || '';
+
+  if (variant === 'fade') {
+    return (
+      <div className="intro-overlay intro-fade" onClick={() => { revealRef.current(); doneRef.current(); }} role="button" aria-label="Skip intro" tabIndex={0}>
+        <div className="intro-content">
+          <img src={LOGO_URL} alt="" className="intro-logo" />
+          <p className="intro-eyebrow">A Bespoke Proposal For</p>
+          <h1 className="intro-name intro-name-letters" aria-label={name}>
+            {name.split('').map((ch, i) => (
+              <span key={i} aria-hidden="true" style={{ animationDelay: `${900 + i * 55}ms` }}>{ch === ' ' ? ' ' : ch}</span>
+            ))}
+          </h1>
+          <div className="intro-rule" />
+        </div>
+        <span className="intro-skip">Tap to skip</span>
+      </div>
+    );
+  }
+
+  return (
+    <div className="intro-overlay intro-letterbox" onClick={() => { revealRef.current(); doneRef.current(); }} role="button" aria-label="Skip intro" tabIndex={0}>
+      <div className="intro-bar intro-bar-top" />
+      <div className="intro-bar intro-bar-bottom" />
+      <div className="intro-content">
+        <img src={LOGO_URL} alt="" className="intro-logo" />
+        <p className="intro-eyebrow">A Bespoke Proposal For</p>
+        <h1 className="intro-name intro-name-credit">{name}</h1>
+        <div className="intro-rule" />
+      </div>
+      <span className="intro-skip">Tap to skip</span>
+    </div>
+  );
+};
+
+// Background reel behind the couple's name. The photo shows until the video can play,
+// and stays if the video is blocked, the phone saves data, or motion is reduced.
+const HeroMedia = ({ image, useVideo }) => {
+  const videoRef = useRef(null);
+  const [videoReady, setVideoReady] = useState(false);
+  const [isSmall] = useState(() => {
+    try { return window.matchMedia('(max-width: 767px)').matches; } catch (e) { return false; }
+  });
+
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!useVideo || !v) return;
+    v.muted = true;          // iOS only autoplays muted video, and React doesn't set the attribute
+    v.defaultMuted = true;
+    const p = v.play();
+    if (p && p.catch) p.catch(() => { /* autoplay blocked: the photo stays */ });
+  }, [useVideo]);
+
+  return (
+    <div className="absolute inset-0 z-0 overflow-hidden bg-black">
+      <div className="hero-kenburns absolute inset-0">
+        <img src={image} alt="" className="absolute inset-0 w-full h-full object-cover" />
+        {useVideo && (
+          <video
+            ref={videoRef}
+            className={`absolute inset-0 w-full h-full object-cover transition-opacity duration-[1500ms] no-print ${videoReady ? 'opacity-100' : 'opacity-0'}`}
+            src={isSmall ? HERO_VIDEO.mobile : HERO_VIDEO.desktop}
+            autoPlay
+            muted
+            loop
+            playsInline
+            preload="auto"
+            onPlaying={() => setVideoReady(true)}
+          />
+        )}
+      </div>
+      <div className="absolute inset-0 bg-gradient-to-b from-black/60 via-black/35 to-black/85" />
+      <div className="absolute inset-0 hero-vignette" />
+    </div>
+  );
+};
+
 const App = () => {
   const isDirectClientLink = window.location.hash.startsWith('#/quote/');
   
@@ -199,6 +389,13 @@ const App = () => {
   const [deletingId, setDeletingId] = useState(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [videoStarted, setVideoStarted] = useState(false);
+
+  // Cinematic opening
+  const [quoteReady, setQuoteReady] = useState(!isDirectClientLink); // hide the page until the real quote has loaded
+  const [introStyle, setIntroStyle] = useState(DEFAULT_INTRO_STYLE);
+  const [introPlaying, setIntroPlaying] = useState(false);
+  const [introKey, setIntroKey] = useState(0);
+  const [heroRevealed, setHeroRevealed] = useState(false);
 
   // Booking tracker
   const [bookingId, setBookingId] = useState(null);
@@ -359,6 +556,36 @@ const App = () => {
     }
   }, [view, proposalData.clientName]);
 
+  // Decide whether the opening title sequence plays. Live site: once per quote per visit.
+  // Staging: every time, so the styles can be compared.
+  useEffect(() => {
+    if (view !== 'preview' || !quoteReady || notFound) return;
+    const seenKey = `spark-intro-${currentQuoteId || 'preview'}`;
+    const skip = introStyle === 'off' || prefersReducedMotion() || (!IS_STAGING && safeSession.get(seenKey));
+    if (skip) {
+      setIntroPlaying(false);
+      setHeroRevealed(true);
+      return;
+    }
+    safeSession.set(seenKey, '1');
+    window.scrollTo(0, 0);
+    setHeroRevealed(false);
+    setIntroPlaying(true);
+  }, [view, quoteReady, notFound, currentQuoteId, introStyle, introKey]);
+
+  // No scrolling underneath the intro.
+  useEffect(() => {
+    if (!introPlaying) return undefined;
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => { document.body.style.overflow = prev; };
+  }, [introPlaying]);
+
+  const finishIntro = () => {
+    setIntroPlaying(false);
+    setHeroRevealed(true);
+  };
+
   const openWhatsApp = (msg) => {
     const encoded = encodeURIComponent(msg);
     window.open(`https://wa.me/${WHATSAPP_NUMBER}?text=${encoded}`, '_blank');
@@ -420,23 +647,32 @@ const App = () => {
               setNotFound(true);
               setIsUnlocked(true);
               setView('preview');
+              setQuoteReady(true);
               return;
             }
 
             setProposalData(data);
-            setNotFound(false); 
+            setNotFound(false);
             setIsExpired(Date.now() > getExpiryBase(data) + (EXPIRY_DAYS * DAY_MS));
-            if (!isAdmin) {
-              await updateDoc(docRef, { views: increment(1), lastViewedAt: Date.now() });
-            }
             setIsUnlocked(true);
             setView('preview');
+            setQuoteReady(true);
+            if (!isAdmin) {
+              updateDoc(docRef, { views: increment(1), lastViewedAt: Date.now() }).catch(() => {});
+            }
           } else {
-            setNotFound(true); 
-            setIsUnlocked(true); 
+            setNotFound(true);
+            setIsUnlocked(true);
             setView('preview');
+            setQuoteReady(true);
           }
-        } catch (err) { console.error(err); }
+        } catch (err) {
+          console.error(err);
+          setNotFound(true);
+          setIsUnlocked(true);
+          setView('preview');
+          setQuoteReady(true);
+        }
       }
     };
     if (user) checkHash();
@@ -937,6 +1173,15 @@ const App = () => {
     );
   }
 
+  // Couples see a quiet black screen (not the template quote) until their proposal has loaded.
+  if ((loading && isDirectClientLink) || (view === 'preview' && !quoteReady)) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-black">
+        <img src={LOGO_URL} alt="The Spark Studios" className="h-12 opacity-60 animate-pulse" style={{ mixBlendMode: 'screen' }} />
+      </div>
+    );
+  }
+
   if (loading) return <div className="min-h-screen flex items-center justify-center bg-white animate-pulse font-sans font-black tracking-widest uppercase text-slate-400">The Spark Studios</div>;
 
   return (
@@ -948,6 +1193,72 @@ const App = () => {
         body { font-family: 'Montserrat', sans-serif; -webkit-font-smoothing: antialiased; }
         h1, h2, h3, h4 { font-family: 'Cormorant Garamond', serif !important; }
         .package-card-featured { box-shadow: 0 32px 80px rgba(197,160,89,0.18); }
+
+        /* ---- Scroll reveal ---- */
+        .reveal { opacity: 0; transform: translate3d(0, 28px, 0); transition: opacity 1s cubic-bezier(.2,.65,.2,1), transform 1s cubic-bezier(.2,.65,.2,1); }
+        .reveal.reveal-in { opacity: 1; transform: none; }
+
+        /* ---- Hero ---- */
+        .hero-kenburns { animation: spark-kenburns 16s cubic-bezier(.2,.6,.2,1) forwards; transform-origin: 50% 45%; }
+        @keyframes spark-kenburns { from { transform: scale(1.14); } to { transform: scale(1.0); } }
+        .hero-vignette { background: radial-gradient(ellipse at center, rgba(0,0,0,0) 45%, rgba(0,0,0,.55) 100%); }
+        .hero-line { opacity: 0; transform: translate3d(0, 18px, 0); filter: blur(8px); transition: opacity 1.2s ease, transform 1.2s cubic-bezier(.2,.65,.2,1), filter 1.2s ease; }
+        .hero-show .hero-line { opacity: 1; transform: none; filter: blur(0); }
+        .hero-show .hero-line-2 { transition-delay: .18s; }
+        .hero-show .hero-line-3 { transition-delay: .36s; }
+        .hero-show .hero-line-4 { transition-delay: .9s; }
+        .scroll-cue { position: relative; width: 1px; height: 56px; background: rgba(255,255,255,.18); overflow: hidden; }
+        .scroll-cue::after { content: ''; position: absolute; left: 0; top: -40%; width: 1px; height: 40%; background: #C5A059; animation: spark-scroll 2.2s cubic-bezier(.6,0,.4,1) infinite; }
+        @keyframes spark-scroll { from { top: -40%; } to { top: 100%; } }
+
+        /* ---- Intro: shared ---- */
+        .intro-overlay { position: fixed; inset: 0; z-index: 200; display: flex; align-items: center; justify-content: center; cursor: pointer; overflow: hidden; -webkit-tap-highlight-color: transparent; }
+        .intro-content { position: relative; z-index: 2; text-align: center; padding: 0 2rem 4rem; max-width: 56rem; width: 100%; } /* mirrors the hero title block so the names line up */
+        .intro-logo { height: 4rem; margin: 0 auto 4rem; mix-blend-mode: screen; opacity: 0; }
+        .intro-eyebrow { font-family: 'Montserrat', sans-serif; font-weight: 800; font-size: 10px; letter-spacing: .6em; text-transform: uppercase; color: rgba(255,255,255,.6); margin-bottom: 2rem; line-height: 1rem; opacity: 0; }
+        .intro-name { font-family: 'Cormorant Garamond', serif !important; font-style: italic; font-weight: 600; color: #fff; line-height: 1; font-size: 3.75rem; }
+        @media (min-width: 768px) { .intro-name { font-size: 6rem; } }
+        .intro-rule { position: absolute; bottom: 1.75rem; left: 50%; transform: translateX(-50%); height: 1px; width: 0; background: linear-gradient(90deg, transparent, #C5A059, transparent); }
+        .intro-skip { position: absolute; z-index: 3; bottom: 1.5rem; left: 50%; transform: translateX(-50%); font-family: 'Montserrat', sans-serif; font-weight: 700; font-size: 9px; letter-spacing: .4em; text-transform: uppercase; color: rgba(255,255,255,.3); opacity: 0; animation: spark-fade-in .6s ease 1.2s forwards; }
+        @keyframes spark-fade-in { to { opacity: 1; } }
+
+        /* ---- Intro A: letterbox (bars close to cinema widescreen, then open) ---- */
+        .intro-letterbox { animation: spark-intro-out .01s linear 3.95s forwards; }
+        .intro-bar { position: absolute; left: 0; right: 0; height: 50vh; background: #000; z-index: 1; }
+        .intro-bar-top { top: 0; animation: spark-bar-top 3.95s cubic-bezier(.7,0,.2,1) forwards; }
+        .intro-bar-bottom { bottom: 0; animation: spark-bar-bottom 3.95s cubic-bezier(.7,0,.2,1) forwards; }
+        @keyframes spark-bar-top { 0%, 45% { transform: translateY(0); } 62%, 78% { transform: translateY(-76%); } 100% { transform: translateY(-101%); } }
+        @keyframes spark-bar-bottom { 0%, 45% { transform: translateY(0); } 62%, 78% { transform: translateY(76%); } 100% { transform: translateY(101%); } }
+        .intro-letterbox .intro-logo { animation: spark-in-out-a 3.2s ease .2s forwards; }
+        .intro-letterbox .intro-eyebrow { animation: spark-in-out-b 2.6s ease .8s forwards; }
+        .intro-letterbox .intro-name-credit { opacity: 0; animation: spark-credit 2.6s cubic-bezier(.2,.65,.2,1) 1.0s forwards; }
+        .intro-letterbox .intro-rule { animation: spark-rule 2.2s ease 1.5s forwards; }
+        @keyframes spark-in-out-a { 0% { opacity: 0; } 25% { opacity: .9; } 80% { opacity: .9; } 100% { opacity: 0; } }
+        @keyframes spark-in-out-b { 0% { opacity: 0; transform: translateY(6px); } 30% { opacity: 1; transform: none; } 80% { opacity: 1; } 100% { opacity: 0; } }
+        @keyframes spark-credit { 0% { opacity: 0; letter-spacing: .25em; filter: blur(10px); } 45% { opacity: 1; letter-spacing: 0; filter: blur(0); } 82% { opacity: 1; } 100% { opacity: 0; letter-spacing: 0; } }
+        @keyframes spark-rule { 0% { width: 0; opacity: 1; } 45% { width: 160px; opacity: 1; } 85% { width: 160px; opacity: 1; } 100% { width: 160px; opacity: 0; } }
+        @keyframes spark-intro-out { to { visibility: hidden; } }
+
+        /* ---- Intro B: fade from black, name written letter by letter ---- */
+        .intro-fade { background: #000; animation: spark-fade-away 1.1s ease 2.5s forwards; }
+        @keyframes spark-fade-away { to { opacity: 0; visibility: hidden; } }
+        .intro-fade .intro-logo { animation: spark-in-out-a 2.6s ease .1s forwards; }
+        .intro-fade .intro-eyebrow { animation: spark-in-out-b 2.4s ease .5s forwards; }
+        .intro-name-letters span { display: inline-block; opacity: 0; transform: translateY(.25em); filter: blur(6px); animation: spark-letter .7s cubic-bezier(.2,.65,.2,1) forwards; }
+        @keyframes spark-letter { to { opacity: 1; transform: none; filter: blur(0); } }
+        .intro-fade .intro-rule { animation: spark-rule 2.2s ease 1.2s forwards; }
+
+        @media (prefers-reduced-motion: reduce) {
+          .reveal, .hero-line { opacity: 1 !important; transform: none !important; filter: none !important; transition: none !important; }
+          .hero-kenburns, .scroll-cue::after { animation: none !important; }
+          .intro-overlay { display: none !important; }
+        }
+
+        @media print {
+          .reveal, .hero-line { opacity: 1 !important; transform: none !important; filter: none !important; transition: none !important; }
+          .intro-overlay, .scroll-cue { display: none !important; }
+          .hero-kenburns { animation: none !important; transform: none !important; }
+        }
         @media print {
           .no-print { display: none !important; }
           body { background: #fff !important; }
@@ -1421,6 +1732,13 @@ const App = () => {
             <div>
               <label className="text-[10px] font-black uppercase tracking-widest text-slate-400 block mb-2">Hero Image URL</label>
               <input value={proposalData.heroImage} onChange={e => updateField('heroImage', e.target.value)} className="w-full border border-slate-200 rounded-2xl px-5 py-3 text-sm outline-none focus:ring-1 focus:ring-slate-300"/>
+              <p className="text-[10px] text-slate-400 mt-2">Shown while the background reel loads, and on phones in data-saver mode.</p>
+            </div>
+            <div className="flex items-center gap-4">
+              <label className="text-[10px] font-black uppercase tracking-widest text-slate-400">Background Reel Video</label>
+              <button onClick={() => updateField('showHeroVideo', proposalData.showHeroVideo === false)} className={`w-12 h-6 rounded-full transition-all relative ${proposalData.showHeroVideo !== false ? 'bg-[#C5A059]' : 'bg-slate-200'}`}>
+                <div className={`absolute top-1 w-4 h-4 bg-white rounded-full shadow transition-all ${proposalData.showHeroVideo !== false ? 'left-7' : 'left-1'}`}/>
+              </button>
             </div>
             <div>
               <label className="text-[10px] font-black uppercase tracking-widest text-slate-400 block mb-2">Loom Video URL</label>
@@ -1607,24 +1925,64 @@ const App = () => {
 
           {!notFound && (
             <div>
-              {/* HERO */}
-              <div className="relative min-h-screen flex flex-col items-center justify-center overflow-hidden">
-                <div className="absolute inset-0 z-0">
-                  <img src={proposalData.heroImage} alt="Hero" className="w-full h-full object-cover"/>
-                  <div className="absolute inset-0 bg-gradient-to-b from-black/60 via-black/40 to-black/80"/>
-                </div>
-                <div className="relative z-10 text-center px-8 max-w-4xl mx-auto">
-                  <img src={LOGO_URL} alt="Spark Studios" className="h-16 mx-auto mb-16" style={{mixBlendMode: 'screen', opacity: 0.95}}/>
-                  <p className="text-[10px] font-black text-white/60 tracking-[0.6em] uppercase mb-8">A Bespoke Proposal For</p>
-                  <h1 className="text-6xl md:text-8xl font-serif italic text-white font-black leading-none mb-16">{proposalData.clientName}</h1>
+              {/* INTRO TITLE SEQUENCE */}
+              {introPlaying && (
+                <CinematicIntro
+                  key={`${introStyle}-${introKey}`}
+                  variant={introStyle}
+                  clientName={proposalData.clientName}
+                  onReveal={() => setHeroRevealed(true)}
+                  onDone={finishIntro}
+                />
+              )}
 
+              {/* HERO */}
+              <div className={`relative min-h-screen flex flex-col items-center justify-center overflow-hidden ${heroRevealed ? 'hero-show' : ''}`}>
+                <HeroMedia
+                  image={proposalData.heroImage}
+                  useVideo={proposalData.showHeroVideo !== false && !prefersReducedMotion() && !prefersSaveData()}
+                />
+                <div className="relative z-10 text-center px-8 max-w-4xl mx-auto">
+                  <img src={LOGO_URL} alt="Spark Studios" className="hero-line h-16 mx-auto mb-16" style={{mixBlendMode: 'screen'}}/>
+                  <p className="hero-line hero-line-2 text-[10px] font-black text-white/60 tracking-[0.6em] uppercase mb-8">A Bespoke Proposal For</p>
+                  <h1 className="hero-line hero-line-3 text-6xl md:text-8xl font-serif italic text-white font-semibold leading-none mb-16">{proposalData.clientName}</h1>
+                </div>
+                <div className="hero-line hero-line-4 absolute bottom-10 left-1/2 -translate-x-1/2 z-10 flex flex-col items-center gap-4 no-print">
+                  <span className="text-[9px] font-black text-white/50 tracking-[0.5em] uppercase">Scroll</span>
+                  <div className="scroll-cue"/>
                 </div>
               </div>
+
+              {/* STAGING ONLY: compare intro styles */}
+              {IS_STAGING && (
+                <div className="no-print fixed bottom-4 left-4 z-[150] flex items-center gap-1 bg-black/80 backdrop-blur text-white rounded-2xl p-1 shadow-2xl">
+                  <span className="px-3 text-[9px] font-black uppercase tracking-widest text-amber-300">Intro</span>
+                  {[
+                    { key: 'letterbox', label: 'Letterbox' },
+                    { key: 'fade', label: 'Fade' },
+                    { key: 'off', label: 'Off' }
+                  ].map((opt) => (
+                    <button
+                      key={opt.key}
+                      onClick={() => setIntroStyle(opt.key)}
+                      className={`px-3 py-2 rounded-xl text-[10px] font-black uppercase tracking-widest transition-all ${introStyle === opt.key ? 'bg-[#C5A059] text-white' : 'text-white/60 hover:text-white'}`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                  <button
+                    onClick={() => setIntroKey((k) => k + 1)}
+                    className="px-3 py-2 rounded-xl text-[10px] font-black uppercase tracking-widest text-white/60 hover:text-white border-l border-white/10"
+                  >
+                    Replay
+                  </button>
+                </div>
+              )}
 
               {/* LOOM VIDEO */}
               {proposalData.loomUrl && (
                 <section className="bg-slate-950 py-24 md:py-32 px-8">
-                  <div className="max-w-4xl mx-auto text-center">
+                  <Reveal><div className="max-w-4xl mx-auto text-center">
                     <p className="text-[10px] font-black text-slate-500 tracking-[0.5em] uppercase mb-6">Personal Message</p>
                     <h2 className="text-4xl md:text-5xl font-serif italic text-white font-black mb-12">{proposalData.videoInviteText || "A Message For You"}</h2>
                     <div className="relative rounded-[2rem] overflow-hidden shadow-2xl bg-black aspect-video">
@@ -1645,34 +2003,34 @@ const App = () => {
                         />
                       )}
                     </div>
-                  </div>
+                  </div></Reveal>
                 </section>
               )}
 
               {/* VISION */}
               <section className="max-w-4xl mx-auto py-24 md:py-32 px-8 text-center">
-                <p className="text-[10px] font-black text-slate-400 tracking-[0.5em] uppercase mb-8">The Vision</p>
-                <p className="text-2xl md:text-3xl font-serif italic text-slate-800 leading-[1.7] font-black">{proposalData.visionStatement}</p>
+                <Reveal><p className="text-[10px] font-black text-slate-400 tracking-[0.5em] uppercase mb-8">The Vision</p></Reveal>
+                <Reveal delay={150}><p className="text-2xl md:text-3xl font-serif italic text-slate-800 leading-[1.7] font-medium">{proposalData.visionStatement}</p></Reveal>
               </section>
 
               {/* COVERAGE DAYS */}
               <section className="bg-slate-950 py-24 md:py-32 px-8">
                 <div className="max-w-6xl mx-auto">
-                  <div className="text-center mb-16 md:mb-24">
+                  <Reveal><div className="text-center mb-16 md:mb-24">
                     <h2 className="text-4xl md:text-6xl font-serif italic text-white font-black leading-none mb-8">Coverage Plan</h2>
                     <p className="text-[11px] font-black text-slate-500 tracking-[0.5em] uppercase">Your Days, Our Commitment</p>
-                  </div>
+                  </div></Reveal>
                   <div className={`grid gap-6 ${proposalData.days.length <= 2 ? 'md:grid-cols-2' : proposalData.days.length === 3 ? 'md:grid-cols-3' : 'md:grid-cols-4'}`}>
-                    {proposalData.days.map(day => (
-                      <div key={day.id} className={`relative p-10 rounded-[2.5rem] border transition-all ${day.highlight ? 'bg-[#C5A059] border-[#C5A059] shadow-2xl shadow-[#C5A059]/30 scale-105' : 'bg-white/5 border-white/10 hover:bg-white/10'}`}>
+                    {proposalData.days.map((day, dayIdx) => (
+                      <Reveal key={day.id} delay={dayIdx * 120} className="h-full"><div key={day.id} className={`relative h-full p-10 rounded-[2.5rem] border transition-all ${day.highlight ? 'bg-[#C5A059] border-[#C5A059] shadow-2xl shadow-[#C5A059]/30 scale-105' : 'bg-white/5 border-white/10 hover:bg-white/10'}`}>
                         {day.highlight && <div className="absolute -top-3 left-1/2 -translate-x-1/2 bg-white text-[#C5A059] text-[9px] font-black px-4 py-1.5 rounded-full uppercase tracking-widest">Main Day</div>}
                         <div className={`w-12 h-12 rounded-2xl flex items-center justify-center mb-8 ${day.highlight ? 'bg-white/20 text-white' : 'bg-white/10 text-[#C5A059]'}`}>
                           {IconMap[day.icon] || <Clock size={18}/>}
                         </div>
                         <p className={`text-[10px] font-black uppercase tracking-[0.3em] mb-3 ${day.highlight ? 'text-white/70' : 'text-slate-500'}`}>{day.date}</p>
                         <h3 className={`text-3xl font-serif italic font-black mb-4 leading-none ${day.highlight ? 'text-white' : 'text-white'}`}>{day.label}</h3>
-                        <p className={`text-sm font-black ${day.highlight ? 'text-white/80' : 'text-slate-400'}`}>{day.desc}</p>
-                      </div>
+                        <p className={`text-sm font-medium ${day.highlight ? 'text-white/80' : 'text-slate-400'}`}>{day.desc}</p>
+                      </div></Reveal>
                     ))}
                   </div>
                 </div>
@@ -1681,18 +2039,18 @@ const App = () => {
               {/* PACKAGES */}
               <section className="w-full py-24 md:py-32 px-8">
                 <div className="max-w-7xl mx-auto">
-                <div className="text-center mb-16 md:mb-24">
+                <Reveal><div className="text-center mb-16 md:mb-24">
                   <h2 className="text-4xl md:text-6xl font-serif italic font-black text-slate-950 leading-none mb-8">Your Collection</h2>
                   <p className="text-[11px] font-black text-slate-400 tracking-[0.5em] uppercase">Curated For You</p>
-                </div>
+                </div></Reveal>
                 <div className={`grid gap-8 ${
                   proposalData.packages.filter(p => p.isVisible).length === 1 ? 'max-w-xl mx-auto grid-cols-1' :
                   proposalData.packages.filter(p => p.isVisible).length === 2 ? 'grid-cols-1 md:grid-cols-2 max-w-4xl mx-auto' :
                   proposalData.packages.filter(p => p.isVisible).length >= 4 ? 'grid-cols-1 md:grid-cols-2 xl:grid-cols-3' :
                   'grid-cols-1 md:grid-cols-3'
                 }`}>
-                  {proposalData.packages.filter(p => p.isVisible).map(item => (
-                    <div key={item.id} className={`relative flex flex-col rounded-[3rem] border overflow-hidden transition-all ${item.isHighlighted ? 'bg-slate-950 border-[#C5A059]/30 package-card-featured' : 'bg-white border-slate-100 hover:shadow-xl'}`}>
+                  {proposalData.packages.filter(p => p.isVisible).map((item, pkgIdx) => (
+                    <Reveal key={item.id} delay={pkgIdx * 140} className="h-full"><div key={item.id} className={`relative h-full flex flex-col rounded-[3rem] border overflow-hidden transition-all ${item.isHighlighted ? 'bg-slate-950 border-[#C5A059]/30 package-card-featured' : 'bg-white border-slate-100 hover:shadow-xl'}`}>
                       {item.isHighlighted && (
                         <div className="bg-[#C5A059] text-white text-[9px] font-black tracking-[0.4em] uppercase py-3 text-center">Most Popular</div>
                       )}
@@ -1727,7 +2085,7 @@ const App = () => {
                         </div>
                         <button onClick={() => openWhatsApp(`Hi Waqar! I'd like to book the ${item.name} Story.`)} className="w-full py-8 rounded-[2.5rem] font-black text-[11px] tracking-[0.5em] uppercase shadow-xl bg-[#121212] text-white hover:bg-[#C5A059] transition-all">Inquire Selection <MessageCircle size={20} className="inline-block ml-2" /></button>
                       </div>
-                    </div>
+                    </div></Reveal>
                   ))}
                 </div>
                 </div>
@@ -1735,7 +2093,7 @@ const App = () => {
 
               {/* ADD-ONS */}
               <section className="max-w-5xl mx-auto pb-16 md:pb-24 px-8">
-                <div className="border border-[#C5A059]/20 rounded-[3rem] p-10 md:p-14 bg-[#fdfcf9]">
+                <Reveal><div className="border border-[#C5A059]/20 rounded-[3rem] p-10 md:p-14 bg-[#fdfcf9]">
                   <div className="mb-10">
                     <p className="text-[10px] font-black text-[#C5A059] tracking-[0.5em] uppercase mb-3">Optional Enhancements</p>
                     <h3 className="text-3xl md:text-4xl font-serif italic text-slate-950 leading-none">Enhance Your Story</h3>
@@ -1756,27 +2114,27 @@ const App = () => {
                       </div>
                     ))}
                   </div>
-                </div>
+                </div></Reveal>
               </section>
 
               {/* THE PROCESS */}
               <section className="max-w-6xl mx-auto py-24 md:py-32 px-8">
-                <div className="text-center mb-16 md:mb-24">
+                <Reveal><div className="text-center mb-16 md:mb-24">
                   <h2 className="text-4xl md:text-6xl font-light mb-8 leading-none italic font-serif">The Process</h2>
                   <p className="text-[11px] font-black text-slate-400 tracking-[0.5em] uppercase">A Sequence of Excellence</p>
-                </div>
+                </div></Reveal>
                 <div className="grid md:grid-cols-3 gap-16 relative">
                   {[
                     { step: "01", title: "Vision Call", desc: "A creative session to align on the artistic direction and schedule flow.", icon: <MessageCircle /> },
                     { step: "02", title: "Confirmation", desc: "A 30% retainer and signed agreement secure your specific block in our calendar.", icon: <Award /> },
                     { step: "03", title: "Final Design", desc: "Timeline refinements and reference reviews 30 days prior to refine timeline specifics.", icon: <Map /> }
                   ].map((item, idx) => (
-                    <div key={idx} className="relative z-10 text-center flex flex-col items-center group">
+                    <Reveal key={idx} delay={idx * 160}><div key={idx} className="relative z-10 text-center flex flex-col items-center group">
                       <div className="w-24 h-24 bg-white border border-slate-100 rounded-full flex items-center justify-center mb-8 shadow-xl text-[#C5A059] group-hover:bg-[#C5A059] group-hover:text-white transition-all duration-500 font-black">{item.icon}</div>
                       <span className="text-[10px] font-black text-[#C5A059] mb-4 uppercase tracking-[0.4em] font-black">{item.step}</span>
                       <h4 className="text-4xl font-serif italic mb-6 text-slate-950 font-black">{item.title}</h4>
                       <p className="text-xl leading-relaxed text-slate-500 font-medium px-4">{item.desc}</p>
-                    </div>
+                    </div></Reveal>
                   ))}
                 </div>
               </section>
@@ -1786,7 +2144,7 @@ const App = () => {
                 <div className="max-w-6xl mx-auto">
                   <div className="grid md:grid-cols-2 gap-16 md:gap-24 items-center">
                     {/* Photo */}
-                    <div className="relative">
+                    <Reveal><div className="relative">
                       <div className="relative rounded-[3rem] overflow-hidden aspect-[3/4] max-w-sm mx-auto md:mx-0 shadow-2xl">
                         <img 
                           src={WAQAR_PHOTO}
@@ -1804,10 +2162,10 @@ const App = () => {
                       {/* Decorative accent */}
                       <div className="absolute -top-6 -right-6 w-32 h-32 border border-[#C5A059]/20 rounded-[2rem] hidden md:block"/>
                       <div className="absolute -bottom-6 -left-6 w-20 h-20 bg-[#C5A059]/10 rounded-2xl hidden md:block"/>
-                    </div>
+                    </div></Reveal>
 
                     {/* Text */}
-                    <div className="text-white">
+                    <Reveal delay={150}><div className="text-white">
                       <p className="text-[10px] font-black text-[#C5A059] tracking-[0.5em] uppercase mb-6">Behind the Lens</p>
                       <h2 className="text-5xl md:text-6xl font-serif italic font-black leading-none mb-10">
                         Meet Waqar.
@@ -1830,12 +2188,12 @@ const App = () => {
                           { label: "Satisfaction", value: "5★" }
                         ].map((stat, i) => (
                           <div key={i} className="border border-white/10 rounded-2xl p-5 text-center">
-                            <p className="text-3xl font-serif italic font-black text-[#C5A059] mb-1">{stat.value}</p>
+                            <p className="text-3xl font-serif italic font-black text-[#C5A059] mb-1"><CountUp value={stat.value}/></p>
                             <p className="text-[9px] font-black uppercase tracking-[0.3em] text-slate-500">{stat.label}</p>
                           </div>
                         ))}
                       </div>
-                    </div>
+                    </div></Reveal>
                   </div>
                 </div>
               </section>
@@ -1844,13 +2202,13 @@ const App = () => {
               {proposalData.workLinks && proposalData.workLinks.length > 0 && (
                 <section className="bg-slate-950 py-24 md:py-32 px-8 font-black border-t border-white/5">
                   <div className="max-w-5xl mx-auto font-black">
-                    <div className="text-center mb-16 font-serif">
+                    <Reveal><div className="text-center mb-16 font-serif">
                       <h2 className="text-3xl md:text-5xl italic text-white mb-8 font-serif leading-none font-black">Selected Stories</h2>
                       <p className="text-[11px] font-black text-slate-500 tracking-[0.4em] uppercase">Recommended Viewing</p>
-                    </div>
+                    </div></Reveal>
                     <div className="grid sm:grid-cols-2 gap-8 font-black">
-                      {proposalData.workLinks.map((link) => (
-                        <a key={link.id} href={link.url} target="_blank" rel="noopener noreferrer" className="bg-white/5 border border-white/10 p-10 rounded-[3rem] flex items-center justify-between group hover:bg-white/10 transition-all font-black">
+                      {proposalData.workLinks.map((link, linkIdx) => (
+                        <Reveal key={link.id} delay={linkIdx * 120}><a key={link.id} href={link.url} target="_blank" rel="noopener noreferrer" className="h-full bg-white/5 border border-white/10 p-10 rounded-[3rem] flex items-center justify-between group hover:bg-white/10 transition-all font-black">
                           <div>
                             <h4 className="text-white font-bold text-xl mb-2 font-serif italic leading-none font-black">{link.title}</h4>
                             <div className="flex items-center gap-2">
@@ -1859,7 +2217,7 @@ const App = () => {
                             </div>
                           </div>
                           <div className="w-12 h-12 bg-white/10 text-white rounded-full flex items-center justify-center group-hover:bg-[#C5A059] group-hover:scale-110 transition-all shrink-0"><LinkIcon size={18} /></div>
-                        </a>
+                        </a></Reveal>
                       ))}
                     </div>
                   </div>
@@ -1869,14 +2227,14 @@ const App = () => {
               {/* KIND WORDS — now a carousel with Google badge */}
               <section className="bg-[#fafaf9] py-24 md:py-32 px-8 border-y border-slate-100">
                 <div className="max-w-6xl mx-auto">
-                  <div className="text-center mb-16 md:mb-20">
+                  <Reveal><div className="text-center mb-16 md:mb-20">
                     <h2 className="text-4xl md:text-6xl font-serif italic mb-8 text-slate-950 leading-none font-black">Kind Words</h2>
                     <div className="flex flex-col items-center gap-4">
                       <GoogleReviewsBadge />
                       <p className="text-[11px] font-black text-slate-400 tracking-[0.5em] uppercase">Trusted by Spark Couples</p>
                     </div>
-                  </div>
-                  <ReviewCarousel reviews={proposalData.reviews} />
+                  </div></Reveal>
+                  <Reveal delay={120}><ReviewCarousel reviews={proposalData.reviews} /></Reveal>
                 </div>
               </section>
 
@@ -1885,25 +2243,25 @@ const App = () => {
                 <div className="absolute top-0 left-0 w-full h-full opacity-10 bg-[url('https://www.transparenttextures.com/patterns/carbon-fibre.png')]"></div>
                 <div className="max-w-6xl mx-auto relative z-10">
                   <div className="grid md:grid-cols-2 gap-24 items-center">
-                    <div className="text-left leading-relaxed font-black">
+                    <Reveal><div className="text-left leading-relaxed font-black">
                       <h3 className="text-6xl md:text-8xl mb-12 italic leading-none text-white font-serif font-black">Your Legacy Starts Here.</h3>
                       <div className="space-y-12">
                         <div className="flex gap-8">
                           <div className="w-16 h-16 rounded-[1.5rem] border border-white/20 flex items-center justify-center shrink-0 shadow-lg shadow-black/50 font-black"><Clock size={28} className="text-[#C5A059]" strokeWidth={1} /></div>
-                          <div className="font-black"><h4 className="font-black text-[11px] tracking-[0.4em] uppercase mb-4 text-[#C5A059]">Duration</h4><p className="text-xl font-bold text-white tracking-tight font-black leading-tight">Active for 30 days — Valid until {new Date(getExpiryBase(proposalData) + (EXPIRY_DAYS * DAY_MS)).toLocaleDateString()}</p></div>
+                          <div className="font-black"><h4 className="font-black text-[11px] tracking-[0.4em] uppercase mb-4 text-[#C5A059]">Duration</h4><p className="text-xl font-semibold text-white tracking-tight leading-tight">Active for 30 days — Valid until {new Date(getExpiryBase(proposalData) + (EXPIRY_DAYS * DAY_MS)).toLocaleDateString()}</p></div>
                         </div>
                         <div className="flex gap-8">
                           <div className="w-16 h-16 rounded-[1.5rem] border border-white/20 flex items-center justify-center shrink-0 shadow-lg shadow-black/50 font-black"><Award size={28} className="text-[#C5A059]" strokeWidth={1} /></div>
-                          <div className="font-black"><h4 className="font-black text-[11px] tracking-[0.4em] uppercase mb-4 text-[#C5A059]">Contract</h4><p className="text-xl font-bold text-white tracking-tight font-black leading-tight">A signed agreement formalizes all details and dates.</p></div>
+                          <div className="font-black"><h4 className="font-black text-[11px] tracking-[0.4em] uppercase mb-4 text-[#C5A059]">Contract</h4><p className="text-xl font-semibold text-white tracking-tight leading-tight">A signed agreement formalizes all details and dates.</p></div>
                         </div>
                       </div>
-                    </div>
-                    <div className="bg-white text-slate-950 p-12 md:p-24 rounded-[4rem] shadow-2xl relative group overflow-hidden font-black">
+                    </div></Reveal>
+                    <Reveal delay={150}><div className="bg-white text-slate-950 p-12 md:p-24 rounded-[4rem] shadow-2xl relative group overflow-hidden font-black">
                       <div className="absolute top-0 right-0 w-64 h-64 bg-[#C5A059]/5 rounded-bl-[10rem] transition-transform duration-[2s] group-hover:scale-125"></div>
                       <h4 className="text-4xl md:text-6xl font-serif mb-10 italic leading-none font-black font-black">Vision Call</h4>
                       <p className="text-slate-600 mb-16 text-xl leading-relaxed font-medium pr-4">To ensure our artistic styles align, we invite you to a brief 15-minute introductory session.</p>
                       <button onClick={() => openWhatsApp(`Hi Spark Studios! We'd like to schedule a Vision Call for ${proposalData.clientName}.`)} className="w-full bg-[#C5A059] text-white py-8 rounded-[2.5rem] font-black text-[11px] uppercase tracking-[0.5em] shadow-2xl hover:bg-slate-950 transition-all active:scale-95 flex items-center justify-center gap-4">Connect on WhatsApp <MessageCircle size={20} /></button>
-                    </div>
+                    </div></Reveal>
                   </div>
                   <div className="mt-32 md:mt-48 pt-20 border-t border-white/10 text-center font-black"><p className="text-[11px] uppercase tracking-[1em] opacity-40 font-black">The Spark Studios &copy; 2026</p></div>
                 </div>
